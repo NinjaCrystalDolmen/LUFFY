@@ -1,0 +1,87 @@
+name: Refresh TODO list
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Refresh changed Python TODO entries
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+
+          readme = Path('README.md')
+          lines = readme.read_text().splitlines()
+          heading = '### 📝 Complete TODO List'
+          start = lines.index(heading)
+          end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith('## '))
+
+          entry_re = re.compile(r'^- \[ \] \*\*(.+):(\d+)\*\* - (.*)$')
+          entries = []
+          for line in lines[start + 1:end]:
+              if not line.strip():
+                  continue
+              match = entry_re.fullmatch(line)
+              if not match:
+                  raise RuntimeError(f'Unexpected TODO section line: {line!r}')
+              entries.append((match.group(1), int(match.group(2)), match.group(3)))
+
+          changed = set(subprocess.check_output(
+              ['git', 'diff', '--name-only', 'origin/main...HEAD', '--', '*.py'],
+              text=True,
+          ).splitlines())
+          if not changed:
+              raise RuntimeError('No changed Python files found')
+
+          retained = [entry for entry in entries if entry[0] not in changed]
+          generated = []
+          for path in sorted(changed):
+              source = Path(path)
+              if not source.exists():
+                  continue
+              for line_number, source_line in enumerate(source.read_text().splitlines(), start=1):
+                  match = re.search(r'#\s*TODO\b(.*)$', source_line)
+                  if not match:
+                      continue
+                  message = match.group(1).strip()
+                  if message.startswith(':'):
+                      message = message[1:].strip()
+                  generated.append((path, line_number, message))
+
+          updated = sorted(retained + generated, key=lambda entry: (entry[0], entry[1]))
+          output = lines[:start + 1] + ['']
+          output.extend(f'- [ ] **{path}:{line_number}** - {message}'
+                        for path, line_number, message in updated)
+          output.extend([''] + lines[end:])
+          readme.write_text('\n'.join(output) + '\n')
+
+          print(f'Changed Python files: {sorted(changed)}')
+          print(f'TODO entries: {len(entries)} -> {len(updated)}')
+          for path in sorted(changed):
+              print(f'{path}: {sum(entry[0] == path for entry in generated)} current TODOs')
+          PY
+
+      - name: Commit refreshed README
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add README.md
+          if git diff --cached --quiet; then
+            echo 'README is already up to date'
+          else
+            git commit -m 'docs: refresh TODO list for dev changes'
+            git push origin HEAD:dev
+          fi
